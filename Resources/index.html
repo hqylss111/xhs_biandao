@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>编导工作台</title>
+<link rel="stylesheet" href="studio.css">
+<link rel="stylesheet" href="library.css">
+<link rel="stylesheet" href="journal.css">
+<script defer src="library.js"></script>
+<script defer src="journal.js"></script>
+<script defer src="skills.js"></script>
+<script defer src="cloud.js"></script>
+<script defer src="studio.js"></script>
+</head>
+<body>
+<header id="bar">
+  <div class="brand"><svg viewBox="0 0 40 40" width="34" height="34"><rect fill="#206451" x="0" y="0" width="40" height="40" rx="11"/><path d="M8 17h24v12q0 3-3 3H11q-3 0-3-3z" fill="#fff9e9"/><path d="M18 21v7l6-3.5z" fill="#206451"/><g transform="rotate(-10 8 15)"><rect x="8" y="10" width="24" height="5" rx="1" fill="#f3c394"/><path d="M14 10l3 5m5-5 3 5" stroke="#206451" stroke-width="3"/></g></svg>编导工作台</div>
+  <nav id="tabs" aria-label="工作区"></nav>
+  <div class="controls"><button id="cloud" class="btn" title="飞书连接与同步">连接飞书</button><button id="capture" class="btn">蒲公英采集</button><button id="settings" title="知识库位置与导入" aria-label="设置"></button></div>
+</header>
+<main id="view"><div class="empty">读取本机知识库…</div></main>
+<dialog id="modal"></dialog>
+<div id="toast" role="status"></div>
+</body></html>

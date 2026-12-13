@@ -1,0 +1,23 @@
+# Only source and synthetic tests belong here.
+.DS_Store
+build/
+*.app/
+*.xlsx
+*.csv
+*.zip
+*.json
+*.ndjson
+*.log
+*.png
+*.icns
+.编导工作台/
+.env*
+*.pem
+*.key
+__pycache__/
+*.py[cod]
+.venv*/
+outputs/
+交付/
+.swiftpm/
+.build/
