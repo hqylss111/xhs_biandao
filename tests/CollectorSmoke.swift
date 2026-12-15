@@ -61,7 +61,7 @@ private struct SmokeTest {
             }
         }
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 40000000000)
+            try? await Task.sleep(nanoseconds: 65000000000)
             fputs("本地 WebKit 测试页加载超时。\n", stderr)
             exit(2)
         }
@@ -78,13 +78,14 @@ private struct SmokeTest {
 
         func read<T: Decodable>(_ phase: String) async throws -> T {
             let location = "https://pgy.xiaohongshu.com/solar/pre-trade/blogger-detail/000000000000000000000000"
-            let js = "const location = new URL(fixtureURL); return await (\(script))(phase);"
+            let js = "const location = new URL(fixtureURL); return await (\(script))(phase, {noteDetails:true});"
             let result = try await webView.callAsyncJavaScript(js,
                                                               arguments: ["fixtureURL": location, "phase": phase],
                                                               in: nil, contentWorld: .page)
             return try JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: result!))
         }
         let started = Date()
+        _ = try await webView.evaluateJavaScript("showDetail(1)")
         let profile: CreatorProfile = try await read("overview")
         _ = try await webView.evaluateJavaScript("window.showNoRecentCooperation()")
         let noRecentCooperation: CreatorProfile = try await read("overview")
@@ -103,12 +104,25 @@ private struct SmokeTest {
         try require(both.cooperation?.overflowCount == "50" && both.cooperation?.overflowPeople == "40" &&
                     both.cooperation?.overflowUnknown == nil, "概览双指标同时出现时不覆盖")
         let notes: NoteScan = try await read("notes")
+        try require(notes.complete && notes.notes.count == 3, "详情分页完整 \(notes.warnings)")
+        try require(notes.notes.map(\.id) == (1...3).map { String(format: "%024d", $0) } &&
+                    notes.notes.map(\.linkSource) == ["详情复制", nil, "详情复制"], "逐条读取详情复制按钮，列表已有 ID 时跳过")
+        let clean = try await webView.evaluateJavaScript("""
+            !document.querySelector("aside") && !window.unwanted && window.copies === 2 &&
+            document.execCommand === window.oldCopy && (!navigator.clipboard || navigator.clipboard.writeText === window.oldWrite)
+            """)
+        try require(clean as? Bool == true, "关闭详情、恢复复制函数且不触碰其他操作")
         let cross: NoteScan = try await read("cross")
         try require(cross.notes.first?.overflowLabel == "外溢进店量|外溢进店人数" &&
                     cross.notes.first?.overflowPeople == "0", "跨域卡片双指标同时出现时不覆盖")
         try require(notes.notes[1].contentType == "视频笔记" && notes.notes[1].promotion == "含推广流量" &&
                     notes.notes[0].promotion == nil, "只保留实际展示的类型与推广标记")
         try verify(Observations(profile: profile, notes: notes, cross: cross), output: output, started: started)
+        _ = try await webView.evaluateJavaScript("window.failedCopy = true; void 0")
+        let failed: NoteScan = try await read("notes")
+        let closed = try await webView.evaluateJavaScript("window.copies === 3 && !document.querySelector('aside') && !window.unwanted")
+        try require(failed.complete && failed.notes.map(\.id) == [nil, notes.notes[1].id, nil] && closed as? Bool == true,
+                    "详情日期不符时不点击复制，复制为空时不借用其他行链接")
         try await verifySearch(script, in: webView, loader: loader)
     }
 
@@ -221,6 +235,18 @@ private struct SmokeTest {
                     mismatch.notes[0].overflowCount == nil, "ID 冲突不合并")
         let duplicate = merge([note(nil, "重复"), note(nil, "重复")], [note(nil, "重复", "2")])
         try require(duplicate.notes.count == 3 && duplicate.notes[0].overflowCount == nil, "重名不猜")
+        try require(mismatch.notes.allSatisfy { $0.link == nil }, "冲突不生成笔记链接")
+        let uid = "0123456789abcdef01234567"
+        var fixed = sample
+        fixed.profile.homepage = "https://www.xiaohongshu.com/user/profile/" + uid
+        let item = ProfileNote(id: ids[5], title: "无ID", date: "2026-11-03")
+        fixed.fillLinks(uid: uid, from: [item, ProfileNote(id: ids[4], title: item.title, date: item.date)])
+        fixed.fillLinks(uid: ids[5], from: [item])
+        try require(fixed.notes[2].link == nil, "不同博主或同日同名不补")
+        fixed.fillLinks(uid: uid, from: [item])
+        try require(fixed.linkedCount == 6 && fixed.notes[2].link == "https://www.xiaohongshu.com/explore/" + ids[5] &&
+                    !fixed.notes[2].qualityFlags.contains("缺笔记ID") &&
+                    fixed.notes[2].qualityFlags.contains { $0.contains("大于阅读") }, "补链后保留其他核对提示")
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("pgy-test-" + UUID().uuidString)
         let store = SnapshotStore(directory: directory)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -373,8 +399,41 @@ private struct SmokeTest {
         medianResults.insertAdjacentHTML("beforeend", pair("外溢进店量中位数", "50") + pair("外溢进店人数中位数", "40"));
       };
       renderMedians(true);
+      window.copies = 0;
+      window.oldCopy = document.execCommand;
+      window.oldWrite = navigator.clipboard?.writeText;
+      function showDetail(index) {
+        const [id,title,originalDate] = common[index];
+        const date = window.failedCopy && !index ? "2025-11-04" : originalDate;
+        const panel = document.createElement("aside");
+        panel.style.height = "330px";
+        panel.innerHTML = '<header><b>笔记详情</b><button><span>复制小红书笔记链接</span></button>' +
+          '<button aria-label="关闭">×</button></header><h2>' + title + '</h2><p>发布于 ' + date +
+          ' 17:46</p><div>本篇笔记数据</div><button class="close-invite">邀约</button>';
+        const [copy, close, danger] = panel.querySelectorAll("button");
+        danger.onclick = () => window.unwanted = true;
+        close.onclick = () => panel.remove();
+        copy.onclick = () => {
+          window.copies++;
+          if (window.failedCopy) return;
+          const link = "https://www.xiaohongshu.com/discovery/item/" + id + "?xsec_token=fake";
+          if (index && navigator.clipboard) return navigator.clipboard.writeText(link);
+          setTimeout(() => {
+            const el = document.createElement("textarea");
+            el.value = "分享笔记 " + link;
+            panel.appendChild(el);
+            el.focus();
+            el.select();
+            document.execCommand("copy");
+            el.remove();
+          }, 55);
+        };
+        document.body.appendChild(panel);
+      }
       function card([id, title, date, reads, likes, saves], overflow) {
-        return '<article class="note" data-note-id="' + id + '"><h3 class="title">' + title + '</h3>' +
+        const attrs = id.endsWith("2") ? ' data-note-id="' + id + '"' :
+          ' onclick="showDetail(' + (Number(id)-1) + ')"';
+        return '<article class="note"' + attrs + '><h3 class="title">' + title + '</h3>' +
           (id.endsWith("2") ? '<div>视频笔记</div><div>含推广流量</div>' : '') +
           pair('阅读', reads) + pair('点赞', likes) + pair('收藏', saves) +
           pair('发布时间', date) + (overflow === undefined ? '' : pair('外溢进店量', overflow) +

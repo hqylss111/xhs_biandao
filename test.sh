@@ -4,9 +4,13 @@ cd "$(dirname "$0")"
 work="$(mktemp -d "${TMPDIR:-/tmp}/biandao-test.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
 /usr/bin/python3 -I -B -m unittest discover -s tests
+if command -v node >/dev/null; then
+    node tests/link-cards.js
+    node tests/profile-notes.js
+fi
 xcrun --sdk macosx swiftc -swift-version 5 -enable-bare-slash-regex \
     -target "$(uname -m)-apple-macos13.0" -module-cache-path "$work/cache" \
-    Collector/Capture.swift Collector/Workbook.swift tests/CollectorSmoke.swift -o "$work/CollectorSmoke"
+    Services.swift Collector/Capture.swift Collector/NoteLinks.swift Collector/Workbook.swift tests/CollectorSmoke.swift -o "$work/CollectorSmoke"
 "$work/CollectorSmoke" --model-only "$work/summary.xlsx"
 "$work/CollectorSmoke" Resources/Collector.js "$work/collector.xlsx"
 mkdir -p "$work/fixture/outputs/随手PO知识库V2"

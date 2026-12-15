@@ -9,7 +9,7 @@ async function collectPgy(phase, input = {}) {
     !Array.from(node.children).some((child) => clean(text(child)) === value)
   );
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const phaseDeadline = Date.now() + 90000;
+  let phaseDeadline = Date.now() + 90000;
   const isSearch = phase.startsWith("search");
   const detail = /^\/solar\/pre-trade\/blogger-detail\/([^/]+)\/?$/u.exec(location.pathname);
   const square = location.pathname.replace(/\/$/u, "") === "/solar/pre-trade/note/kol";
@@ -303,13 +303,71 @@ async function collectPgy(phase, input = {}) {
       } : null
     };
   }
+  function noteIdentity(value) {
+    if (typeof value !== "string" || !/^[a-fA-F0-9]{24}$/u.test(value)) return null;
+    const id = value.toLowerCase();
+    return { id, href: "https://www.xiaohongshu.com/explore/" + id };
+  }
   function noteURL(raw) {
+    if (typeof raw !== "string") return null;
+    const value = raw.trim();
+    // Only direct note routes. Never derive an ID from a redirect, a profile or a query string.
+    if (!/^(?:https:\/\/|\/{1,2})[^/]/iu.test(value) || /[\\\s]/u.test(value)) return null;
     try {
-      const url = new URL(raw, location.href);
-      if (url.protocol !== "https:" || !/(^|\.)xiaohongshu\.com$/u.test(url.hostname)) return null;
-      const id = url.pathname.match(/\/(?:explore|discovery\/item|note(?:-detail)?)\/([a-z\d]{12,})(?:\/|$)/iu)?.[1];
-      return id ? { id, href: url.origin + url.pathname } : null;
+      const url = new URL(value, location.href);
+      if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
+      const pgy = url.hostname === "pgy.xiaohongshu.com";
+      if (!pgy && url.hostname !== "www.xiaohongshu.com" && url.hostname !== "xiaohongshu.com") return null;
+      const path = pgy ? url.pathname.replace(/^\/solar\/pre-trade\//u, "/") : url.pathname;
+      const match = /^\/(?:explore|discovery\/item|note(?:-detail)?|user\/profile\/[a-zA-Z0-9_-]+)\/([^/]+)\/?$/u.exec(path);
+      return noteIdentity(match?.[1]);
     } catch { return null; }
+  }
+  const noteAttributes = ["data-note-id", "data-noteid", "data-note_id"];
+  const linkAttributes = ["href", "data-href", "data-url", "data-link", "data-note-url",
+    "data-noteurl", "data-note-link", "data-notelink", "data-note-href", "data-notehref"];
+  const identitySelector = [...noteAttributes, ...linkAttributes].map((name) => "[" + name + "]")
+    .concat("article", "img", "video", "h2", "h3", "h4", "[class*=title i]", "[class*=cover i]",
+      "[class*=note-card i]", "[class*=note-item i]", "[class*=noteCard i]", "[class*=noteItem i]").join(",");
+  function renderedNoteIDs(part, add) {
+    // Look only at this element's own rendered props. Skip getters, state, parent trees and generic IDs.
+    const own = (obj, name) => obj && typeof obj === "object" ?
+      Object.getOwnPropertyDescriptor(obj, name)?.value : undefined;
+    function inspect(props) {
+      if (!props) return;
+      add(noteIdentity(own(props, "noteId")));
+      for (const name of ["note", "noteInfo", "noteData", "noteCard", "item", "data"]) {
+        add(noteIdentity(own(own(props, name), "noteId")));
+      }
+    }
+    try {
+      inspect(own(own(part, "__vnode"), "props"));
+      const component = own(part, "__vueParentComponent");
+      const owner = own(own(component, "vnode"), "el");
+      if (!owner || owner === part) inspect(own(component, "props"));
+      inspect(own(own(own(part, "__vue__"), "$options"), "propsData"));
+      const key = Object.keys(part).find((name) => name.startsWith("__reactProps$"));
+      if (key) inspect(own(part, key));
+    } catch {} // A disconnected component must not prevent reading the rest of the card.
+  }
+  function cardIdentity(card) {
+    const ids = new Set();
+    const add = (note) => { if (note) ids.add(note.id); };
+    const parts = [card, ...elements(card, identitySelector)];
+    const wrapper = card.parentElement;
+    if (wrapper?.matches(identitySelector) && text(wrapper) === text(card)) parts.push(wrapper);
+    for (const part of parts) {
+      if (!showing(part)) continue;
+      for (const name of noteAttributes) add(noteIdentity(part.getAttribute(name)));
+      for (const name of linkAttributes) {
+        const raw = part.getAttribute(name);
+        if (raw) add(noteURL(raw));
+      }
+      renderedNoteIDs(part, add);
+      if (ids.size > 1) return { id: null, link: null, idConflict: true };
+    }
+    const note = noteIdentity(ids.values().next().value);
+    return { id: note?.id ?? null, link: note?.href ?? null, idConflict: false };
   }
   function cardFrom(node) {
     for (let el = node.parentElement, depth = 0; el && depth < 8; el = el.parentElement, depth++) {
@@ -331,13 +389,6 @@ async function collectPgy(phase, input = {}) {
         card = parent;
         if (elements(card, "img, video").length) break;
       }
-      const link = [card, ...elements(card, "a[href]")].map((part) =>
-        noteURL(part.getAttribute("href"))
-      ).find(Boolean);
-      const explicitID = [card, ...elements(card, "[data-note-id], [data-noteid]")]
-        .map((part) => part.getAttribute("data-note-id") || part.getAttribute("data-noteid"))
-        .find((part) => part && /^[a-z\d_-]{8,}$/iu.test(part));
-      const idConflict = Boolean(explicitID && link && explicitID !== link.id);
       const media = elements(card, "img, video").find(showing);
       let cover = null;
       if (media) {
@@ -362,7 +413,7 @@ async function collectPgy(phase, input = {}) {
       const tags = ["视频笔记", "图文笔记"].filter((name) => labels(card, name).length);
       const badge = labels(card, "含推广流量").length > 0;
       return { element: card, data: {
-        id: explicitID || link?.id || null, link: link?.href || null, cover, date, idConflict,
+        ...cardIdentity(card), cover, date,
         title: title || null, reads: field(card, "阅读"), likes: field(card, "点赞"),
         contentType: tags.length === 1 ? tags[0] : null, promotion: badge ? "含推广流量" : null,
         saves: field(card, "收藏"), ...overflowFields(card)
@@ -530,6 +581,179 @@ async function collectPgy(phase, input = {}) {
         (paginator.active === null || visibleKeys(area.cards) !== previous);
     }, "切回第 1 页时没有读到结果。");
   }
+  // Detail drawers render a copy control with no href on many PGY builds.
+  // Capture only the specific button's outgoing note URL, never read the user's clipboard.
+  const plain = value => String(value ?? "").normalize("NFC").replace(/\s+/gu,"").trim();
+  const fullTitle = value => String(value ?? "").normalize("NFC").trim().replace(/\s+/gu," ");
+  const copyLabel = /^复制(?:小红书)?笔记链接$/u;
+  const visible = n => !!n?.isConnected && showing(n) && getComputedStyle(n).display !== "none";
+  const noteCopyControl = () => elements(document,
+    "button,a,span,div,[role=button],[title],[aria-label],[data-clipboard-text]").find(n =>
+      n.childElementCount < 6 && visible(n) &&
+      [n.getAttribute("title"), n.getAttribute("aria-label"), text(n)].some(s=>copyLabel.test(plain(s))) &&
+      !elements(n,"span,div,button,a").some(x => copyLabel.test(plain(text(x))) && visible(x)));
+  function notePanel(control) {
+    for (let p = control; p && p !== document.body; p=p.parentElement) {
+      if (!text(p).includes("笔记详情")) continue;
+      if (p.matches("[role=dialog],aside,[class*=drawer i],[class*=modal i],[class*=dialog i]") &&
+          !/header|title|head\b/iu.test(p.className) && !text(p).includes("仅展示跨域合作笔记") &&
+          (p.getBoundingClientRect().height > 130 || text(p).includes("本篇笔记数据"))) return p;
+      if ((text(p).includes("本篇笔记数据") || text(p).includes("发布于")) &&
+          !text(p).includes("仅展示跨域合作笔记")) return p;
+    }
+    return null;
+  }
+  async function closeNotePanel(control) {
+    if (!visible(control)) return true;
+    const root = notePanel(control);
+    const closeSelector = '[aria-label*="关闭"],[aria-label="Close" i],[title="关闭"],[title="Close" i],[class*="close" i],[data-icon="close" i],button';
+    for(let header=control.parentElement; header && header!==document.body; header=header.parentElement){
+      if (text(header).includes("仅展示跨域合作笔记")) break;
+      if (text(header).includes("笔记详情")) {
+        const close=elements(header,closeSelector).find(x=>{
+          const detail = [x.getAttribute("title"),x.getAttribute("aria-label"),x.getAttribute("data-icon"),
+                          x.getAttribute("class"),plain(text(x))].join(" ");
+          return visible(x) && !x.contains(control) && !/邀约|投放|合作|加[入到]|清单|分享|关注|私信|购买|复制/iu.test(detail)
+            && /close|关闭|[×✕✖]/iu.test(detail) && plain(text(x)).length<=8;
+        });
+        if(close){
+          (close.closest("button,[role=button]") || close).dispatchEvent(new MouseEvent("click",{bubbles:true,cancelable:true,view:window}));
+          break;
+        }
+      }
+      if (header===root) break;
+    }
+    const deadline = Date.now() + 1200;
+    while (visible(control) && Date.now() < deadline) await wait(65);
+    return !visible(control);
+  }
+  async function copyFromNote(control) {
+    const button=control.closest("button,a,[role=button],[data-clipboard-text]") || control;
+    let link=null, different=false;
+    function take(raw){
+      if(typeof raw !== "string") return;
+      for (const item of [raw.trim(),...(raw.match(/https?:\/\/[^\s，。；"'<>]+/gu) || [])]){
+        // Some copy controls emit the legacy HTTP form. Never open it, only parse an
+        // allowlisted path and construct the HTTPS permalink from the verified note ID.
+        const next=noteURL(item.replace(/^http:\/\//iu,"https://"));
+        if (!next) continue;
+        if (link && next.id!==link.id) different=true;
+        else link=next;
+      }
+    }
+    for (const n of [control,button,control.parentElement]){
+      for (const a of ["href","data-clipboard-text","data-copy-text","data-note-url"]) take(n?.getAttribute(a));
+    }
+    if(!link){
+      const cb=navigator.clipboard, restores=[];
+      function replace(object, key, fn) {
+        if (!object) return;
+        const old=Object.getOwnPropertyDescriptor(object,key);
+        try {
+          Object.defineProperty(object,key,{configurable:true,writable:true,value:fn});
+          restores.push(()=>{if(old) Object.defineProperty(object,key,old);else delete object[key];});
+        } catch {}
+      }
+      // Some clipboard libraries use a temporary selection instead of Clipboard.writeText.
+      function selected(){
+        const el=document.activeElement;
+        if (el?.matches('input:not([type=password]),textarea') && el.selectionStart!==null &&
+            el.selectionEnd>el.selectionStart) take(el.value.slice(el.selectionStart,el.selectionEnd));
+        take(document.getSelection()?.toString());
+      }
+      function copyEvent(e) { selected(); take(e.clipboardData?.getData("text/plain")); e.preventDefault(); }
+      const oldCommand=document.execCommand;
+      try {
+        replace(cb,"writeText",async value=>take(value));
+        replace(cb,"write",async items=>{
+          for(const item of items) if(item.types?.includes("text/plain"))take(await (await item.getType("text/plain")).text());
+        });
+        replace(document,"execCommand",function(action,...args){
+          if(String(action).toLowerCase()!=="copy") return oldCommand?.call(this,action,...args);
+          selected();
+          return true;
+        });
+        document.addEventListener("copy",copyEvent,true);
+        control.click();
+        const deadline = Date.now() + 1200;
+        while (!link && Date.now() < deadline) { checkPage(); await wait(60); }
+      } finally {
+        document.removeEventListener("copy",copyEvent,true);
+        for(const restore of restores.reverse()) restore();
+      }
+    }
+    return different ? {conflict:true} : link;
+  }
+  const detailCache=new Map();
+  let missedPanels=0;
+  async function readDrawer(card,data) {
+    if(data.id || data.idConflict || !input.noteDetails || !data.title || !data.date) return;
+    const ident=key(data);
+    if(detailCache.has(ident)) { Object.assign(data,detailCache.get(ident));return; }
+    if(missedPanels>=3 || !card.isConnected) return;
+    if(noteCopyControl()) { missedPanels=3; return; }
+    const before=Date.now();
+    let control=null;
+    try {
+      checkPage();
+      const title=fullTitle(data.title);
+      const named=elements(card,"[title],[class*=title i],h1,h2,h3,h4,p,span,a,div")
+        .filter(x=>visible(x)&&(!x.children.length || x.childElementCount<3))
+        .find(x=>fullTitle(x.getAttribute("title"))===title || fullTitle(text(x))===title);
+      const cover=elements(card,"[class*=cover i],img,video,[class*=poster i]").find(visible);
+      const targets=[...new Set([named,cover,card].filter(n=>visible(n)&&
+        !n.closest("a[href],input,button,[role=button][aria-label*=邀约]") &&
+        !/邀约|加入清单|添加合作|立即购买/u.test(plain(n.getAttribute("aria-label")))))];
+      if(!targets.length){detailCache.set(ident,{});return;}
+      const seq=detailCache.size+1;
+      window.__pgyLinkProgress=seq;
+      for (const node of targets.slice(0,2)) {
+        if(!card.isConnected || !visible(node) ||
+           (!fullTitle(text(card)).includes(title) && fullTitle(named?.getAttribute("title"))!==title))break;
+        node.click();
+        const end=Date.now()+1900;
+        do{checkPage();control=noteCopyControl();if(control)break;await wait(90);}while(Date.now()<end);
+        if(control)break;
+        if(labels(document,"笔记详情").length)break;
+      }
+      if(!control){missedPanels++;detailCache.set(ident,{});return;}
+      missedPanels=0;
+      let matched=false;
+      const deadline = Date.now() + 2600;
+      while (Date.now() < deadline) {
+        checkPage();
+        const panel=notePanel(control);
+        if(panel){
+          const body=text(panel);
+          const heading=elements(panel,"h1,h2,h3,h4,[class*=title i],[title],p,span,div").some(n=>
+            n.childElementCount<4 && (fullTitle(text(n))===title||fullTitle(n.getAttribute("title"))===title));
+          const date=body.match(/(?:发布于|发布时间)[\s：:]*(\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2})/u)?.[1]?.replace(/[/.年月]/gu,"-");
+          const day=s=>s.split("-").map(Number).join("-");
+          if (heading && date && day(date) !== day(data.date)) break;
+          if (heading) { matched=true; break; }
+        }
+        await wait(85);
+      }
+      let result={};
+      if(matched && visible(control)){
+        const value=await copyFromNote(control);
+        checkPage();
+        if(value?.conflict)result={idConflict:true};
+        else if(value?.id)result={id:value.id,link:value.href,linkSource:"详情复制"};
+      }
+      detailCache.set(ident,result);
+      Object.assign(data,result);
+    } catch (error) {
+      checkPage(); // Keep access gates, cancellation and navigation fatal for the current pass.
+      missedPanels++;
+      detailCache.set(ident, {});
+    } finally {
+      if(control && !(await closeNotePanel(control))) missedPanels=3;
+      // Keep the list's timeout independent of time spent opening individual notes.
+      phaseDeadline+=Math.min(Date.now()-before,12000);
+    }
+  }
+
   async function scanNotes(cross) {
     const rows = new Map();
     const warnings = [];
@@ -569,7 +793,9 @@ async function collectPgy(phase, input = {}) {
           seenPages.add(signature);
         }
         const pageKeys = new Set();
-        for (const { data } of area.cards) {
+        const originalPage = visibleKeys(area.cards);
+        for (const { element, data } of area.cards) {
+          if (!cross && input.noteDetails) await readDrawer(element, data);
           const rowKey = data.id ? "id:" + data.id : key(data);
           const prior = rows.get(rowKey);
           if (prior && (pageKeys.has(rowKey) || (data.id &&
@@ -592,7 +818,7 @@ async function collectPgy(phase, input = {}) {
             }
             return { notes: [...rows.values()], complete: true, warnings };
           }
-          const previous = visibleKeys(area.cards);
+          const previous = originalPage;
           next.click();
           await until(() => {
             const updated = noteArea();
@@ -758,6 +984,9 @@ async function collectPgy(phase, input = {}) {
   if (isSearch) return await searchResults();
   if (phase === "overview") {
     window.__pgyCaptureStopped = false;
+    window.__pgyLinkProgress = 0;
+    const existing = noteCopyControl();
+    if (existing && !(await closeNotePanel(existing))) throw new Error("请先关闭已打开的笔记详情，再重新采集。");
     return await overview();
   }
   try {

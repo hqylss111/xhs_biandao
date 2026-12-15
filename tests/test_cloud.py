@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'Resources'))
 import cloud
+import pgy_import
 import store
 import sync_rows
 
@@ -201,8 +202,48 @@ class CloudTests(unittest.TestCase):
         batch = self.root / cloud.OUTBOX['metrics']
         batch.mkdir(parents=True)
         (batch / 'sample.json').write_text(json.dumps([dict(metric, 笔记ID='b' * 24)]), encoding='utf-8')
+        self.assertFalse(self.local('status')['pending'])
+        self.assertTrue(self.local('status')['conflicts'])
         with self.assertRaises(ValueError):
             self.sync('push', revision=self.local('status')['revision'])
+        self.assertFalse(self.client.writes)
+
+    def test_link_overlay_keeps_synced_rows_local_and_repairs_only_pending(self):
+        def metric(i):
+            return dict(笔记标题=f'合成标题{i}', 快照ID='same-batch', 小红书ID='example',
+                        发布时间='2025-01-01', 是否跨域='待核实', 阅读=i, 匹配方式='待核对',
+                        笔记ID=None, 笔记链接='', 质量标记='缺笔记ID、未确认笔记ID、待补案例')
+        old = [metric(1), metric(2)]
+        fixed = [dict(row, 笔记ID=code, 笔记链接='https://www.xiaohongshu.com/explore/' + code,
+                      匹配方式='笔记ID', 质量标记='待补案例')
+                 for row, code in zip(old, ('a' * 24, 'b' * 24))]
+        pgy_import.append_batches(self.root, old)
+        cells = sync_rows.encode('metrics', old[0], {}, {})
+        self.client.data['metrics'] = [dict(cells, record_id='rec5')]
+        before = self.sync()
+        previous = self.cache_file.read_bytes()
+        calls = list(self.client.calls)
+        self.assertEqual(pgy_import.append_result(self.root, fixed), (0, 2))
+        result = self.local('load')
+        status = result['cloud']
+        self.assertNotEqual(status['revision'], before['revision'])
+        self.assertEqual(status['pending'], {'metrics': 1})
+        self.assertFalse(status['conflicts'])
+        self.assertEqual([(r['批'], r['原帖']) for r in result['metrics']],
+                         [(1, row['笔记链接']) for row in fixed])
+        cache = cloud.cache(self.root)['rows']
+        self.assertNotIn('笔记ID', cache['metrics'][0])
+        pending, _ = cloud.plan(self.root, cache)
+        item, = pending['metrics'].values()
+        self.assertEqual(item, fixed[1])
+        self.assertEqual(previous, self.cache_file.read_bytes())
+        self.assertEqual(calls, self.client.calls)
+        self.assertFalse(self.client.writes)
+        # Simulate a later pull that already contains the one previously pending link.
+        cells = sync_rows.encode('metrics', item, {}, {})
+        self.client.data['metrics'].append(dict(cells, record_id='rec6'))
+        self.assertFalse(self.sync('pull')['pending'])
+        self.assertEqual(len(self.local('load')['metrics']), 2)
         self.assertFalse(self.client.writes)
 
     def test_lost_receipt_resynchronized_before_next_push(self):

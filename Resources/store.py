@@ -15,6 +15,7 @@ from contextlib import contextmanager
 
 V2 = 'outputs/随手PO知识库V2'
 V3 = '交付/蒲公英商业知识库V3'
+NOTE_LINKS = '补链'
 V4 = '交付/个人创作库V4'
 DRAFTS = V2 + '/创作增量/drafts'
 SH = dt.timezone(dt.timedelta(hours=8))
@@ -130,6 +131,34 @@ def note_id(link):
     return match[1].lower() if match else None
 
 
+def metric_digest(row):
+    # Bind an addition to the exact observation, independent of worksheet order.
+    return digest({k: v for k, v in row.items() if k != '来源行'})
+
+
+def linked_metric(row, code):
+    if not code or row.get('笔记ID') or row.get('笔记链接') or row.get('匹配冲突') == '是':
+        return row
+    flags = re.sub(r'(^|[、；])(?:缺笔记ID|未确认笔记ID)(?=[、；]|$)', '', row.get('质量标记') or '')
+    return dict(row, 笔记ID=code, 笔记链接='https://www.xiaohongshu.com/explore/' + code,
+                匹配方式='笔记ID', 质量标记=flags.lstrip('、；'))
+
+
+def read_links(fd):
+    """Each immutable file contains only source fingerprints and public note IDs."""
+    result = {}
+    for name in sorted(os.listdir(fd)):
+        if not name.endswith('.json'):
+            continue
+        patch = json.loads(read_file(fd, name)[0], object_pairs_hook=unique)
+        require(isinstance(patch, dict) and name == digest(patch) + '.json', '本地补链文件异常，请核对。')
+        for key, code in patch.items():
+            require(re.fullmatch('[0-9a-f]{20}', key) and isinstance(code, str)
+                    and re.fullmatch('[0-9a-f]{24}', code) and result.setdefault(key, code) == code,
+                    '本地补链内容异常或冲突，请核对。')
+    return result
+
+
 def project(row, fields, with_note=False):
     result = {}
     for field in fields:
@@ -222,18 +251,34 @@ class Store:
             result[code] = row
         return list(result.values())
 
+    def metric_links(self, strict=False):
+        try:
+            with directory(self.root, V3 + '/' + NOTE_LINKS) as fd:
+                return read_links(fd)
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, RecursionError):
+            require(not strict, '本地补链文件无法核实，请检查内容和权限。')
+            self.warnings.append('本地补链文件无法核实，已保留原快照。')
+            return {}
+
+    def metric_sources(self, links):
+        for folder, name in ((V3, '商业数据.json'), (V3 + '/批次', None)):
+            yield ((linked_metric(raw, links.get(metric_digest(raw))) if links else raw, file)
+                   for raw, _, file in self.rows(folder, name))
+
     def metrics(self):
         rows = []
         seen = {}
-        for folder, name in ((V3, '商业数据.json'), (V3 + '/批次', None)):
+        for source in self.metric_sources(self.metric_links()):
             batches = defaultdict(list)
-            for raw, _, file in self.rows(folder, name):
+            for raw, file in source:
                 # Same order as pgy_import.identity. Older records may lack stable IDs.
                 user = raw.get('博主主页') or raw.get('小红书ID') or raw.get('博主昵称')
                 key = json.dumps([raw.get('快照ID') or file, user], sort_keys=True)
                 batches[file, key].append(raw)
             for (_, key), sources in batches.items():
-                fingerprint = sorted(digest({k: v for k, v in r.items() if k != '来源行'}) for r in sources)
+                fingerprint = sorted(metric_digest(r) for r in sources)
                 if key in seen:
                     if seen[key] != fingerprint:
                         self.warnings.append('同一商业快照有不同内容，已保留先读取的一份，请核对批次。')

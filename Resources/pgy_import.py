@@ -10,6 +10,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from store import NOTE_LINKS, Store, digest, metric_digest
+
 METRICS = (("原表","原表外溢"),("量","外溢进店量"),("人数","外溢进店人数"))
 # Keep only the collector's source observations. Ignore extra spreadsheet columns,
 # cover URLs and cached ranks, which are computed again for each snapshot.
@@ -390,13 +393,74 @@ def preview(rows):
     if any(r['旧表'] for r in rows):
         output['旧表说明']='原表外溢未区分量与人数，只在原批次内比较。进店不能证明成交。'
     return output
-def append_batches(root, rows):
-    """Compare the full multiset of records, not worksheet positions or capture order."""
-    def canonical(group):
-        if not isinstance(group,list) or not all(isinstance(r,dict) for r in group):
-            raise ValueError("已有快照结构异常，已停止追加")
-        return sorted(json.dumps({k:v for k,v in r.items() if k!="来源行"},
-                                 ensure_ascii=False,sort_keys=True,allow_nan=False) for r in group)
+
+
+def canonical(group):
+    return sorted(json.dumps({k:v for k,v in r.items() if k!="来源行"},
+                             ensure_ascii=False,sort_keys=True,allow_nan=False) for r in group)
+
+
+def check_links(original, incoming, saved, additions):
+    """Validate the entire snapshot before staging links for uniquely identified rows."""
+    def by_title(group):
+        items = defaultdict(list)
+        for row in group:
+            items[row['快照ID'], identity(row), row.get('发布时间'), row.get('笔记标题')].append(row)
+        return items
+
+    def check(condition):
+        if not condition:
+            raise ValueError('同一快照已有不同内容或笔记身份不明确，未覆盖原批次，请核对')
+
+    before, after = by_title(original), by_title(incoming)
+    check(before.keys() == after.keys())
+    for ref, old in before.items():
+        new = after[ref]
+        if canonical(old) == canonical(new):
+            continue
+        _, _, day, title = ref
+        check(len(old) == len(new) == 1 and day and date(day) == day and
+              isinstance(title, str) and title.strip() not in ('', '-', '--', '—', '（未读到标题）', '暂无数据') and
+              not title.rstrip().endswith(('…', '...')))
+        source, target = old[0], new[0]
+        for row in (source, target):
+            check(row.get('匹配冲突') in (None, '', '否') and
+                  not re.search('冲突|同批重复|目录重名|笔记ID格式待核', row.get('质量标记') or ''))
+        code = target.get('笔记ID')
+        check(code and code == note_id(code) and target.get('笔记链接') == 'https://www.xiaohongshu.com/explore/' + code
+              and target.get('匹配方式') in ('笔记ID', '原帖链接'))
+        missing = not any(source.get(k) for k in ('笔记ID', '笔记链接', '原帖'))
+        check(missing or (source.get('笔记ID') == code and source.get('笔记链接') == target['笔记链接']))
+
+        # A new ID can resolve a local case in bind(). Never replace the archived
+        # association, the source flags unrelated to identity, or any metrics.
+        skip = {'笔记ID', '笔记链接', '匹配方式'}
+        flags = {'缺笔记ID', '未确认笔记ID'}
+        if missing and not any(source.get(k) for k in ('案例编号', '关联记录ID', '产品标签')):
+            skip.update(('案例编号', '关联记录ID', '产品标签'))
+            flags.add('待补案例')
+
+        def observation(row):
+            content = {k: v for k, v in row.items() if k not in skip}
+            content['质量标记'] = [s for s in re.split('[；、]', row.get('质量标记') or '') if s and s not in flags]
+            return content
+        check(canonical([observation(source)]) == canonical([observation(target)]))
+        if missing:
+            key = metric_digest(source)
+            check(saved.get(key, code) == code and additions.setdefault(key, code) == code)
+
+    # Include earlier partial repairs when checking for a duplicate ID in this snapshot.
+    ids = []
+    for row in original:
+        key = metric_digest(row)
+        code = row.get('笔记ID') or saved.get(key) or additions.get(key)
+        if code:
+            ids.append(code)
+    check(len(ids) == len(set(ids)))
+
+
+def append_result(root, rows):
+    """Return the counts of new snapshots and newly linked local observations."""
 
     def grouped(records):
         groups = defaultdict(list)
@@ -410,47 +474,60 @@ def append_batches(root, rows):
 
     batches = grouped(rows)
     known = set()
+    additions = {}
 
     def check(existing):
         for key, group in existing.items():
             if key in batches:
                 if canonical(group) != canonical(batches[key]):
-                    raise ValueError('同一快照已有不同内容，未覆盖原批次，请核对')
+                    check_links(group, batches[key], saved, additions)
                 known.add(key)
 
     with directory(root) as workspace, directory('交付', workspace) as delivery, \
             directory('蒲公英商业知识库V3', delivery) as base:
         fcntl.flock(base, fcntl.LOCK_EX)
+        saved = Store(root).metric_links(strict=True)
         try:
             initial = read_at(base, '商业数据.json')
         except FileNotFoundError:
             initial = []
         check(grouped(initial))
-        if known == batches.keys():
-            return 0
-        with directory('批次', base) as fd:
-            # A legacy file may be renamed. Match its contents, not just the filename.
-            for name in os.listdir(fd):
-                if not name.endswith('.json'):
-                    continue
-                groups = grouped(read_at(fd, name))
-                if name[:-5] in batches and name[:-5] not in groups:
-                    raise ValueError('快照文件名与内容不符，未追加')
-                check(groups)
-            return sum(publish(fd, key + '.json', group)
-                       for key, group in batches.items() if key not in known)
+        created = 0
+        if known != batches.keys() or additions:
+            with directory('批次', base) as fd:
+                # A legacy file may be renamed. Match its contents, not just the filename.
+                for name in os.listdir(fd):
+                    if not name.endswith('.json'):
+                        continue
+                    groups = grouped(read_at(fd, name))
+                    if name[:-5] in batches and name[:-5] not in groups:
+                        raise ValueError('快照文件名与内容不符，未追加')
+                    check(groups)
+                created = sum(publish(fd, key + '.json', group)
+                              for key, group in batches.items() if key not in known)
+        patch = {key: code for key, code in additions.items() if key not in saved}
+        if patch:
+            with directory(NOTE_LINKS, base) as fd:
+                publish(fd, digest(patch) + '.json', patch)
+        return created, len(patch)
+
+
+def append_batches(root, rows):
+    return append_result(root, rows)[0]
+
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('xlsx',type=Path);p.add_argument('--root',type=Path,required=True);p.add_argument('--creator')
     p.add_argument('--out',type=Path,help='本地独立输出目录。省略只预览')
-    p.add_argument('--append',action='store_true',help='在知识库 V3 批次目录新增，重跑相同内容跳过')
+    p.add_argument('--append',action='store_true',help='追加快照或单独补齐缺失的原帖链接，重跑相同内容跳过')
     a=p.parse_args()
     rows=analyze(a.xlsx,a.root,a.creator)
     if a.out:
         store(a.out/'商业数据.json',rows);store(a.out/'质量核验.json',report(rows))
     output=preview(rows)
-    if a.append:output['本地新增快照']=append_batches(a.root,rows)
+    if a.append:
+        output['本地新增快照'], output['本地补链条数'] = append_result(a.root, rows)
     print(json.dumps(output,ensure_ascii=False,indent=2))
 if __name__=='__main__':
     try:main()

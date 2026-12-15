@@ -196,7 +196,7 @@ final class StudioApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
                 共 \(stats["笔记记录"] ?? 0) 条记录，已关联案例 \(stats["已配案例"] ?? 0) 条，其中有外溢 \(stats["已配外溢"] ?? 0) 条。身份冲突 \(conflicts) 条。
                 \(labels.joined(separator: "，"))。
 
-                本次先保存到本机，不会修改源表。可在工作台点击飞书按钮追加到云端。
+                新快照保存到本机，已有快照只补缺失的笔记链接。不会修改源表或自动写入飞书。
                 目标目录  \(source.path)
                 """
                 prompt.addButton(withTitle: "追加到本机")
@@ -205,7 +205,8 @@ final class StudioApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
                 let result = try await Services.python("pgy_import", args: args + ["--append"])
                 window.makeKeyAndOrderFront(nil)
                 let count = result["本地新增快照"] as? Int ?? 0
-                _ = try? await web.evaluateJavaScript("studio.refresh('metrics', '新增 \(count) 份快照，重复批次已跳过'); void 0")
+                let added = result["本地补链条数"] as? Int ?? 0
+                _ = try? await web.evaluateJavaScript("studio.refresh('metrics', '新增 \(count) 份快照，已有快照补齐 \(added) 条笔记链接'); void 0")
             } catch { alert("未能完成入库", error.localizedDescription) }
         }
     }

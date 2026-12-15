@@ -49,15 +49,22 @@ enum Services {
             job.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             job.arguments = ["-I", "-B", url.path] + args
             job.standardOutput = out
-            job.standardError = out
+            if name == "backfill" {
+                job.standardError = FileHandle.nullDevice
+            } else {
+                job.standardError = out
+            }
             job.standardInput = stdin
             try job.run()
             if let input { try stdin.fileHandleForWriting.write(contentsOf: input) }
             try stdin.fileHandleForWriting.close()
             let raw = out.fileHandleForReading.readDataToEndOfFile()
             job.waitUntilExit()
-            guard job.terminationStatus == 0,
-                  let answer = try? JSONSerialization.jsonObject(with: raw) as? Object else {
+            let answer = try? JSONSerialization.jsonObject(with: raw) as? Object
+            guard job.terminationStatus == 0, let answer else {
+                if name == "backfill" {
+                    throw StudioError(answer?["error"] as? String ?? "无法完成补链，请检查采集表和系统 Python 3。")
+                }
                 let message = String(decoding: raw.suffix(600), as: UTF8.self)
                 throw StudioError(message.isEmpty ? "无法运行本地组件。请检查系统 Python 3 和开发者命令行工具。" : message)
             }

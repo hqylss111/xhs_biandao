@@ -371,6 +371,104 @@ class ImportTests(unittest.TestCase):
             pgy.append_batches(self.root, edited)
         self.assertFalse((base / '批次').exists())
         self.assertEqual(pgy.append_batches(self.root, self.v2(note(3, 快照ID="next"))), 1)
+
+    def test_reimport_only_adds_links_and_keeps_archived_snapshot(self):
+        def cli():
+            args = ["pgy_import.py", str(self.file), "--root", str(self.root), "--append"]
+            with patch.object(sys, "argv", args), contextlib.redirect_stdout(io.StringIO()) as output:
+                pgy.main()
+            result = json.loads(output.getvalue())
+            return result["本地新增快照"], result["本地补链条数"]
+
+        base = self.root / "交付/蒲公英商业知识库V3"
+        # The first ID was already resolved in the local directory. Only the second is new.
+        old = self.v2(note(1, 笔记ID=None, 质量标记="缺笔记ID"),
+                      note(9, 笔记ID=None, 质量标记="缺笔记ID；普通字段缺失", 收藏=None))
+        self.assertEqual(cli(), (1, 0))
+        archive, = (base / "批次").glob("*.json")
+        original = archive.read_bytes(), archive.stat().st_mtime_ns
+        self.v2(note(9, 笔记链接=POST+nid(9)+"?secret=ignore", 质量标记="普通字段缺失", 收藏=None), note(1))
+        self.assertEqual(cli(), (0, 1))
+        self.assertEqual(cli(), (0, 0))
+        self.assertEqual(pgy.append_result(self.root, old), (0, 0))
+        self.assertEqual((archive.read_bytes(), archive.stat().st_mtime_ns), original)
+        sidecar, = (base / "补链").glob("*.json")
+        self.assertEqual(list(pgy.read(sidecar).values()), [nid(9)])
+        rows = pgy.Store(self.root).load()["metrics"]
+        self.assertEqual([(r['批'], r['原帖']) for r in rows], [(1, POST+nid(1)), (1, POST+nid(9))])
+        self.assertEqual(rows[1]["质量标记"], "普通字段缺失、待补案例、推广未知")
+        self.assertEqual(rows[1]["量排名"], old[1]["量排名"])
+
+    def test_repair_rejects_modified_observations_and_partial_conflicts(self):
+        old = self.v2(note(9, 笔记ID=None, 阅读="1.2万+", 收藏=0), note(10, 笔记ID=None))
+        pgy.append_batches(self.root, old)
+        fixed = self.v2(note(9, 阅读="1.2万+", 收藏=0), note(10))
+        base = self.root / "交付/蒲公英商业知识库V3"
+        for changed in (dict(笔记标题="另一标题"), dict(发布时间="2025-01-01"), dict(阅读原文="1.3万+"),
+                        dict(阅读=12000), dict(点赞=0), dict(收藏=None), dict(外溢进店量=0),
+                        dict(外溢进店人数=1), dict(是否跨域='否'), dict(匹配冲突='是'),
+                        dict(笔记链接=POST+nid(11)), dict(质量标记="其他提示"), dict(推广标记="是")):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                pgy.append_result(self.root, [fixed[1], dict(fixed[0], **changed), dict(fixed[0], 快照ID="new")])
+        self.assertEqual(len(list(base.rglob("*.json"))), 1)
+        self.assertEqual(pgy.append_result(self.root, [fixed[0], old[1]]), (0, 1))
+        for conflict in ([dict(fixed[0], 笔记ID=nid(11), 笔记链接=POST+nid(11)), fixed[1]],
+                         [old[0], dict(fixed[1], 笔记ID=nid(9), 笔记链接=POST+nid(9))]):
+            with self.assertRaises(ValueError):
+                pgy.append_result(self.root, conflict)
+        self.assertEqual(pgy.append_result(self.root, [old[0], fixed[1]]), (0, 1))
+        self.assertEqual(pgy.append_result(self.root, fixed), (0, 0))
+        self.assertEqual([r["原帖"] for r in pgy.Store(self.root).metrics()], [POST+nid(9), POST+nid(10)])
+
+    def test_repair_requires_missing_identity_unique_full_title_and_date(self):
+        cases = [dict(笔记ID=nid(7), 笔记链接=POST+nid(7)), dict(笔记ID=None, 匹配冲突="是"),
+                 dict(笔记ID=None, 笔记标题="省略…"), dict(笔记ID=None, 发布时间=None),
+                 dict(笔记ID=None, 笔记标题="同名"), dict(笔记ID=None, 笔记链接="https://xhslink.com/abc")]
+        for i, opts in enumerate(cases):
+            with self.subTest(opts=opts):
+                root = self.root / str(i)
+                old = self.v2(note(9, **opts))
+                pgy.append_batches(root, old)
+                fixed = self.v2(note(9, 笔记标题=old[0]["笔记标题"], 发布时间=opts.get("发布时间", SERIAL)))
+                with self.assertRaises(ValueError):
+                    pgy.append_result(root, fixed)
+        first = self.v2(note(8, 笔记ID=None), note(10, 笔记标题="标题8"))
+        pgy.append_batches(self.root, first)
+        with self.assertRaises(ValueError):
+            pgy.append_result(self.root, self.v2(note(8), note(10, 笔记标题="标题8")))
+
+    def test_repair_base_file_is_bound_to_original_observation(self):
+        old = self.v2(note(8, 笔记ID=None))
+        base = self.root / "交付/蒲公英商业知识库V3"
+        archive = base / "商业数据.json"
+        pgy.store(archive, old)
+        self.assertEqual(pgy.append_result(self.root, self.v2(note(8))), (0, 1))
+        self.assertEqual(pgy.read(archive), old)
+        self.assertEqual(pgy.Store(self.root).metrics()[0]["原帖"], POST+nid(8))
+        archive.write_text(json.dumps([dict(old[0], 阅读=1)]), encoding="utf-8")
+        self.assertNotIn("原帖", pgy.Store(self.root).metrics()[0])
+
+    def test_repair_symlink_or_malformed_sidecar_cannot_replace_links(self):
+        original = self.v2(note(8, 笔记ID=None))
+        fixed = self.v2(note(8))
+        pgy.append_batches(self.root, original)
+        base = self.root / "交付/蒲公英商业知识库V3"
+        other = self.root / "separate"
+        other.mkdir()
+        (base / "补链").symlink_to(other, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            pgy.append_result(self.root, fixed)
+        self.assertFalse(list(other.iterdir()))
+        (base / "补链").unlink()
+        pgy.append_result(self.root, fixed)
+        sidecar, = (base / "补链").glob("*.json")
+        sidecar.write_text(sidecar.read_text().replace(nid(8), nid(9)), encoding='utf-8')
+        data = pgy.Store(self.root).load()
+        self.assertTrue(data['warnings'])
+        self.assertNotIn('原帖', data['metrics'][0])
+        with self.assertRaises(ValueError):
+            pgy.append_result(self.root, fixed)
+
     def test_preview_separates_metrics_and_creators(self):
         rows = self.v2(note(1, 外溢进店人数=0, 外溢进店量=1001), note(2, 匹配冲突="是"),
                        note(9, 博主昵称="测试乙", 博主主页=HOME+"other", 外溢进店量=None))

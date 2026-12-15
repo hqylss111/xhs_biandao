@@ -9,7 +9,7 @@ enum CaptureWorkbook {
         "推广标记", "笔记类型", "封面", "博主主页", "蒲公英链接", "采集时间", "快照ID",
         "普通列表完整", "跨域列表完整", "匹配方式", "采集状态", "质量标记",
         "量排名", "量对照数", "量对照中位数", "量相对倍数",
-        "人数排名", "人数对照数", "人数对照中位数", "人数相对倍数", "匹配冲突",
+        "人数排名", "人数对照数", "人数对照中位数", "人数相对倍数", "匹配冲突", "链接来源",
     ]
     private static let reviewHeaders = [
         "博主昵称", "小红书ID", "核对范围", "核对原因", "笔记标题", "笔记ID", "笔记链接",
@@ -271,6 +271,7 @@ enum CaptureWorkbook {
                     .text(22, note.matchMethod), .text(23, note.captureStatus),
                     flags.isEmpty ? nil : .text(24, flags, style: 12),
                     .text(33, yesNo(note.matchConflict), style: 8),
+                    .string(34, note.linkSource),
                 ]
                 var values = cells.compactMap { $0 }
                 if let count = counts[index] { values += count.cells(25) }
@@ -316,7 +317,7 @@ enum CaptureWorkbook {
     static func write(_ captures: [CreatorCapture], to output: URL, summary: [String] = []) throws {
         var sheet = Sheet([2, 43, 22, 14, 20, 14, 28, 19, 19])
         var details = Sheet([19, 19, 42, 30, 32, 17, 13, 12, 12, 15, 16, 18, 31, 17, 16, 30, 32,
-                             32, 31, 42, 18, 18, 18, 16, 52, 12, 14, 19, 16, 14, 16, 21, 18, 15],
+                             32, 31, 42, 18, 18, 18, 16, 52, 12, 14, 19, 16, 14, 16, 21, 18, 15, 23],
                             labels: headers, freeze: 3)
         var review = Sheet([19, 19, 14, 59, 41, 31, 31, 17, 14, 16, 18, 32, 18, 32, 31, 42],
                            labels: reviewHeaders, freeze: 2)

@@ -99,16 +99,42 @@ def row_ids(rows, kind):
     return {identity(kind, r): r['record_id'] for r in rows[kind] if r.get('record_id')}
 
 
+def metric_candidate(row, existing, links):
+    # Adding an ID changes the upload key. Check the original key first, even
+    # when the local workbook already has an ID and the cloud snapshot does not.
+    key = identity('metrics', row)
+    if key in existing:
+        return key, row
+    if row.get('笔记ID') and row.get('发布时间') and row.get('笔记标题'):
+        previous = identity('metrics', dict(row, 笔记ID=None, 快照作品键=None))
+        if previous in existing:
+            return previous, row
+    if links:
+        linked = store.linked_metric(row, links.get(store.metric_digest(row)))
+        if linked is not row:
+            return identity('metrics', linked), linked
+    return key, row
+
+
 def plan(root, snapshot):
     """Only app-created/append-only directories are upload candidates. Never copy the whole project."""
     source = store.Store(root)
     pending, conflicts = {}, []
     for kind, folder in OUTBOX.items():
+        if kind == 'metrics':
+            try:
+                links = source.metric_links(strict=True)
+            except store.Invalid as exc:
+                conflicts.append(str(exc))
+                continue
         existing = {identity(kind, r): r for r in snapshot[kind]}
         additions = {}
         for row, _, _ in source.rows(folder, strict=True):
             try:
-                k = identity(kind, row)
+                if kind == 'metrics':
+                    k, row = metric_candidate(row, existing, links)
+                else:
+                    k = identity(kind, row)
                 found = existing.get(k) or additions.get(k)
                 if not found:
                     additions[k] = row
@@ -196,6 +222,28 @@ class CloudStore(store.Store):
         self.primary = {v:k for k,v in SOURCES.items()}
         self.others = {v:k for k,v in OUTBOX.items()}
         self.others.update({V2+'/创作增量/cases':'cases', V3+'/增量/拆解':'decisions', V3+'/增量/规律':'rules'})
+
+    def metric_sources(self, links):
+        if not self.cloud or not links:
+            yield from super().metric_sources(links)
+            return
+        existing = {identity('metrics', row): row for row in self.cloud['metrics']}
+        view = existing.copy()
+        for index, (raw, _, _) in enumerate(super().rows(OUTBOX['metrics'])):
+            try:
+                key, row = metric_candidate(raw, existing, links)
+                if key not in existing:
+                    view.setdefault(key, row)
+                elif not existing[key].get('笔记ID'):
+                    # Display a local link on a verified copy only. Keep the
+                    # remote row, cached snapshot and upload plan unchanged.
+                    code = links.get(store.metric_digest(raw))
+                    if code and sync_rows.equivalent('metrics', raw, existing[key]):
+                        view[key] = store.linked_metric(existing[key], code)
+            except (ValueError, TypeError, KeyError):
+                self.warnings.append('有本地商业记录无法核对，请检查来源。')
+                view[index] = raw  # Keep a flagged row visible, outside the string-keyed sync index.
+        yield ((row, 'feishu') for row in view.values())
 
     def rows(self, folder, filename=None, strict=False):
         main = self.primary.get((folder, filename))

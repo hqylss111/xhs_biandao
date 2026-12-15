@@ -62,6 +62,7 @@ struct NoteObservation: Codable {
     var contentType: String? = nil
     var promotion: String? = nil
     var idConflict: Bool? = nil
+    var linkSource: String? = nil
 }
 
 struct NoteScan: Codable {
@@ -88,10 +89,11 @@ private func exactMetric(_ raw: String?) -> Int? {
 }
 
 struct CapturedNote: Codable {
-    let noteID: String?
+    var noteID: String?
     let title: String?
     let date: String?
-    let link: String?
+    var link: String?
+    var linkSource: String? = nil
     let cover: String?
     let contentType: String?
     let promotion: String?
@@ -105,14 +107,17 @@ struct CapturedNote: Codable {
     let matchMethod: String
     let matchConflict: Bool
     let captureStatus: String
-    let qualityFlags: [String]
+    var qualityFlags: [String]
 
     init(_ normal: NoteObservation, cross: NoteObservation? = nil, status: CrossDomain,
          method: String, conflict: Bool = false) {
-        noteID = normal.id ?? cross?.id
+        let conflicted = conflict || normal.idConflict == true || cross?.idConflict == true
+        let id = (normal.id ?? cross?.id)?.lowercased()
+        noteID = id?.wholeMatch(of: /[a-f0-9]{24}/) != nil ? id : nil
         title = normal.title ?? cross?.title
         date = normal.date ?? cross?.date
-        link = normal.link ?? cross?.link
+        link = conflicted ? nil : noteID.map { "https://www.xiaohongshu.com/explore/" + $0 }
+        linkSource = link == nil ? nil : (normal.linkSource ?? cross?.linkSource ?? "列表卡片")
         cover = normal.cover ?? cross?.cover
         contentType = normal.contentType ?? cross?.contentType
         promotion = normal.promotion ?? cross?.promotion
@@ -124,7 +129,7 @@ struct CapturedNote: Codable {
         overflowCount = cross?.overflowCount
         overflowPeople = cross?.overflowPeople
         matchMethod = method
-        matchConflict = conflict || normal.idConflict == true || cross?.idConflict == true
+        matchConflict = conflicted
         var flags: [String] = []
         if noteID == nil { flags.append("缺笔记ID") }
         if matchConflict { flags.append("身份信息冲突或重复") }
@@ -162,15 +167,16 @@ struct CapturedNote: Codable {
 
 struct CreatorCapture: Codable, Identifiable {
     var profile: CreatorProfile
-    let notes: [CapturedNote]
-    let warnings: [String]
+    var notes: [CapturedNote]
+    var warnings: [String]
     let finishedAt: Date
-    let seconds: Double
+    var seconds: Double
     var ordinaryComplete: Bool? = nil
     var crossComplete: Bool? = nil
     var snapshotID: String = UUID().uuidString
 
     var completeLists: Bool { ordinaryComplete == true && crossComplete == true }
+    var linkedCount: Int { notes.filter { $0.link != nil && !$0.matchConflict }.count }
     var flaggedCount: Int { notes.filter { !$0.qualityFlags.isEmpty }.count }
 
     var id: String { profile.id }

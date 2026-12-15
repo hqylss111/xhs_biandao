@@ -5,7 +5,7 @@ import WebKit
 
 struct CaptureWindow: View {
     @ObservedObject var model: CaptureModel
-    var sendToLibrary: ([CreatorCapture]) -> Void
+    var sendToLibrary: (([CreatorCapture]) -> Void)? = nil
     @FocusState private var editingAddress: Bool
 
     var body: some View {
@@ -60,6 +60,9 @@ struct CaptureWindow: View {
             Button { model.reload() } label: { Image(systemName: "arrow.clockwise") }
                 .help("重新加载").disabled(model.busy)
             Button("博主广场") { model.openSquare() }.disabled(model.busy)
+            Button("小红书登录") { model.openAddress("https://www.xiaohongshu.com/explore") }
+                .disabled(model.busy)
+                .help("仅在需要从博主主页补链接时使用。登录后可返回蒲公英。")
             TextField("蒲公英页面链接", text: $model.addressText)
                 .textFieldStyle(.roundedBorder)
                 .focused($editingAddress)
@@ -108,6 +111,8 @@ struct CaptureWindow: View {
                             Text(record.profile.name).font(.body.weight(.medium)).lineLimit(1)
                             Text("\(record.noteCountLabel)，\(duration(record.seconds))")
                                 .font(.caption).foregroundStyle(.secondary)
+                            Text("笔记链接 \(record.linkedCount)/\(record.notes.count)")
+                                .font(.caption).foregroundStyle(record.linkedCount == record.notes.count ? Color.secondary : .orange)
                             Text("跨域 \(record.notes.filter { $0.crossDomain == .yes }.count) 条 · 待核对 \(record.flaggedCount) 条")
                                 .font(.caption).foregroundStyle(record.issues.isEmpty ? Color.secondary : .orange)
                             Text(record.finishedAt.formatted(date: .abbreviated, time: .shortened))
@@ -135,12 +140,19 @@ struct CaptureWindow: View {
             }
             Divider()
             VStack(alignment: .leading, spacing: 8) {
-                Button {
-                    sendToLibrary(model.selectedRecord.map { [$0] } ?? model.records)
-                } label: {
-                    Label(model.selectedRecord == nil ? "预览入库 · 全部名单" : "预览入库 · 选中博主", systemImage: "tray.and.arrow.down")
-                        .frame(maxWidth: .infinity)
-                }.disabled(model.records.isEmpty || model.busy || model.exporting)
+                Button { model.repairWorkbook() } label: {
+                    Label("补齐旧 Excel 笔记链接…", systemImage: "link").frame(maxWidth: .infinity)
+                }
+                .disabled(model.busy || model.exporting)
+                .help("从小红书主页按博主、日期、完整标题核对，另存副本，保留原表")
+                if let sendToLibrary {
+                    Button {
+                        sendToLibrary(model.selectedRecord.map { [$0] } ?? model.records)
+                    } label: {
+                        Label(model.selectedRecord == nil ? "预览入库 · 全部名单" : "预览入库 · 选中博主", systemImage: "tray.and.arrow.down")
+                            .frame(maxWidth: .infinity)
+                    }.disabled(model.records.isEmpty || model.busy || model.exporting)
+                }
                 if let record = model.selectedRecord {
                     HStack {
                         Button("补填主页链接") {
@@ -240,7 +252,11 @@ final class CaptureModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         collector = Bundle.main.url(forResource: "Collector", withExtension: "js")
             .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        #if STANDALONE
+        let folder = appSupport.appendingPathComponent("PgyCreatorCaptureV2", isDirectory: true)
+        #else
         let folder = appSupport.appendingPathComponent("BiandaoStudio/Collector", isDirectory: true)
+        #endif
         archive = folder.appendingPathComponent("collection.json")
         snapshots = SnapshotStore(directory: folder.appendingPathComponent("snapshots", isDirectory: true))
         super.init()
@@ -381,7 +397,7 @@ final class CaptureModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
                     status = "\(capture.profile.name)的资料已保存，合作笔记未读到。"
                 } else {
                     let state = capture.issues.isEmpty ? "采集完成" : "已保存，部分字段待核对"
-                    status = "\(capture.profile.name)\(state)。\(capture.noteCountLabel)，用时 \(elapsed) 秒。"
+                    status = "\(capture.profile.name)\(state)。\(capture.noteCountLabel)，笔记链接 \(capture.linkedCount)/\(capture.notes.count)，用时 \(elapsed) 秒。"
                 }
             } catch {
                 status = cancelled ? "已停止本次采集。" : "采集未完成。\(message(error))"
@@ -409,7 +425,22 @@ final class CaptureModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         let cross = await scan("cross", on: target, collector: collector)
         try stillOnCreator()
         if let issue = cross.warnings.first(where: accessPaused) { throw CaptureFailure(issue) }
-        return CaptureMatcher.merge(profile: profile, ordinary: ordinary, crossDomain: cross, startedAt: started)
+        var capture = useSavedHomepage(in: CaptureMatcher.merge(profile: profile, ordinary: ordinary,
+                                                                 crossDomain: cross, startedAt: started))
+        if capture.notes.contains(where: { $0.noteID == nil && !$0.matchConflict }), let uid = capture.profileUID {
+            do {
+                status = prefix + "正在从小红书主页核对缺失的链接…"
+                let entries = try await ProfileReader.fetch(uid: uid, cancelled: { self.cancelled }) { count in
+                    self.status = prefix + "已读取 \(count) 条主页记录，正在核对缺失链接…"
+                }
+                capture.fillLinks(uid: uid, from: entries)
+            } catch {
+                capture.warnings.append("主页补链未完成。\(message(error))")
+            }
+            try stillOnCreator()
+            capture.seconds = Date().timeIntervalSince(started)
+        }
+        return capture
     }
 
     private func useSavedHomepage(in capture: CreatorCapture) -> CreatorCapture {
@@ -545,7 +576,9 @@ final class CaptureModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
             let remaining = partial == 0 ? "" : "，其中 \(partial) 位有字段待核对"
             let failed = failures.isEmpty ? "" : "，\(failures.count) 项失败"
             let elapsed = String(format: "%.1f", Date().timeIntervalSince(started))
-            let summary = "\(label)，已读取 \(count)\(total) 位\(remaining)\(failed)，用时 \(elapsed) 秒。"
+            let links = batchRecords.reduce(0) { $0 + $1.linkedCount }
+            let rows = batchRecords.reduce(0) { $0 + $1.notes.count }
+            let summary = "\(label)，已读取 \(count)\(total) 位\(remaining)\(failed)，笔记链接 \(links)/\(rows)，用时 \(elapsed) 秒。"
             batchMessages = [summary] + [problem].compactMap { $0 } + failures
             status = summary + (problem ?? failures.first ?? "")
             hasBatch = !batchRecords.isEmpty
@@ -629,7 +662,20 @@ final class CaptureModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
 
     private func scan(_ phase: String, on target: WKWebView, collector: String) async -> NoteScan {
         do {
-            return try await read(phase, on: target, collector: collector)
+            let progress = Task { @MainActor in
+                guard phase == "notes" else { return }
+                let label = status
+                while !Task.isCancelled && !cancelled {
+                    try? await Task.sleep(nanoseconds: 900_000_000)
+                    if Task.isCancelled || cancelled { return }
+                    if let n = try? await target.evaluateJavaScript("window.__pgyLinkProgress || 0") as? Int,
+                       n > 0, !Task.isCancelled, !cancelled {
+                        status = label + " 正在核对第 \(n) 个详情链接"
+                    }
+                }
+            }
+            defer { progress.cancel() }
+            return try await read(phase, on: target, collector: collector, input: ["noteDetails": phase == "notes"])
         } catch {
             return .failed(message(error))
         }
@@ -673,6 +719,57 @@ final class CaptureModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         } catch {
             status = "本地名单写入失败。你仍可导出当前 Excel。\(error.localizedDescription)"
             return false
+        }
+    }
+
+    func repairWorkbook() {
+        guard !busy && !exporting else { return }
+        let fileType = UTType(filenameExtension: "xlsx") ?? .data
+        let picker = NSOpenPanel()
+        picker.allowedContentTypes = [fileType]
+        picker.title = "选择蒲公英 V2 导出的 Excel"
+        picker.message = "用博主主页核对缺失的笔记链接，只会另存新文件。"
+        guard picker.runModal() == .OK, let source = picker.url else { return }
+        let save = NSSavePanel()
+        save.allowedContentTypes = [fileType]
+        save.directoryURL = source.deletingLastPathComponent()
+        save.nameFieldStringValue = source.deletingPathExtension().lastPathComponent + "-已补笔记链接.xlsx"
+        save.message = "选择新文件名。已有文件不会被覆盖。"
+        guard save.runModal() == .OK, let destination = save.url else { return }
+        guard !FileManager.default.fileExists(atPath: destination.path) else {
+            status = "文件已存在，请另选名称。原表未修改。"
+            return
+        }
+        busy = true
+        cancelled = false
+        status = "正在核对 Excel 里的博主主页和笔记链接…"
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                let book = try await Services.python("backfill", args: ["list", source.path])
+                guard let authors = book["authors"] as? [Object], !authors.isEmpty else {
+                    status = "没有可补的缺失链接，请确认原表有可核对的博主主页。"
+                    return
+                }
+                var directories: [Object] = []
+                for author in authors {
+                    if cancelled { throw CancellationError() }
+                    guard let uid = author["uid"] as? String else { continue }
+                    let name = author["name"] as? String ?? "博主"
+                    status = "正在读取「\(name)」的公开笔记…"
+                    let notes = try await ProfileReader.fetch(uid: uid, cancelled: { self.cancelled }) { count in
+                        self.status = "「\(name)」已读取 \(count) 条主页记录，正在核对笔记链接…"
+                    }
+                    directories.append(["uid":uid, "notes":notes.map { ["id":$0.id, "title":$0.title, "date":$0.date] }])
+                }
+                if cancelled { throw CancellationError() }
+                let payload = try JSONSerialization.data(withJSONObject: ["authors":directories])
+                status = "正在写入 Excel 副本…"
+                let result = try await Services.python("backfill", args: ["repair", source.path, destination.path], input: payload)
+                status = "已另存「\(destination.lastPathComponent)」。补齐 \(result["added"] ?? 0) 条，链接 \(result["linked"] ?? 0)/\(result["total"] ?? 0)，仍缺 \(result["missing"] ?? 0) 条。"
+            } catch {
+                status = cancelled ? "已停止补链。原表未修改。" : "未能补齐链接。\(message(error))"
+            }
         }
     }
 
